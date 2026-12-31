@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MilVR – Foundation</title>
+<style>
+html,body{margin:0;overflow:hidden;background:#000;font:14px system-ui,sans-serif}
+#info{position:fixed;top:8px;left:8px;color:#fff;background:#0009;padding:8px 10px;border-radius:6px}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+</head>
+<body>
+<div id="info">Quest: tap “Enter VR”. Left stick move (click: sprint), right stick turn.<br>Desktop preview: WASD + drag to look.</div>
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+// ===== config.js =====
+// All tuning values in one place. Units: metres, seconds, radians.
+const CONFIG = {
+  move: { walk: 1.8, sprint: 3.8, accel: 12, deadzone: 0.15, bodyRadius: 0.25 },
+  turn: { mode: 'snap', snapAngle: Math.PI / 4, smoothSpeed: 2.0 }, // mode: 'snap' | 'smooth'
+  render: { foveation: 1.0, scale: 1.0 },
+  desktopEyeHeight: 1.7,
+};
+
+// ===== engine.js =====
+
+function createEngine() {
+  const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+  renderer.setSize(innerWidth, innerHeight);
+  renderer.xr.enabled = true;
+  renderer.xr.setReferenceSpaceType('local-floor'); // real floor = y 0
+  renderer.xr.setFramebufferScaleFactor(CONFIG.render.scale);
+  renderer.xr.setFoveation(CONFIG.render.foveation);
+  document.body.append(renderer.domElement, VRButton.createButton(renderer));
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.05, 200);
+  addEventListener('resize', () => {
+    if (renderer.xr.isPresenting) return;
+    camera.aspect = innerWidth / innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(innerWidth, innerHeight);
+  });
+
+  // Systems are objects with update(dt). Add new features here without touching the loop.
+  const systems = [];
+  const clock = new THREE.Clock();
+  const start = () => renderer.setAnimationLoop(() => {
+    const dt = Math.min(clock.getDelta(), 0.05);
+    for (const s of systems) s.update(dt);
+    renderer.render(scene, camera);
+  });
+  return { renderer, scene, camera, systems, start };
+}
+
+// ===== PlayerRig.js =====
+
+// The rig is the player's play space. The headset moves the camera inside it;
+// locomotion moves the rig.
+class PlayerRig extends THREE.Group {
+  constructor({ renderer, scene, camera }) {
+    super();
+    this.camera = camera;
+    this.add(camera);
+    scene.add(this);
+    const reset = () => { camera.position.set(0, CONFIG.desktopEyeHeight, 0); camera.rotation.set(0, 0, 0); };
+    reset();
+    renderer.xr.addEventListener('sessionend', reset);
+  }
+  headPosition(out) { return this.camera.getWorldPosition(out); }
+}
+
+// ===== Hand.js =====
+
+const skin = new THREE.MeshLambertMaterial({ color: 0x4a5138 });   // olive glove
+const pad = new THREE.MeshLambertMaterial({ color: 0x25271f });
+const box = new THREE.BoxGeometry(1, 1, 1);
+
+function part(parent, mat, sx, sy, sz, x = 0, y = 0, z = 0) {
+  const m = new THREE.Mesh(box, mat);
+  m.scale.set(sx, sy, sz);
+  m.position.set(x, y, z);
+  parent.add(m);
+  return m;
+}
+
+// Chain of finger segments pointing along -Y (grip space); returns the joints.
+function finger(parent, lengths, width) {
+  const joints = [];
+  let node = parent;
+  lengths.forEach((len, i) => {
+    const j = new THREE.Group();
+    if (i) j.position.y = -lengths[i - 1];
+    part(j, i === lengths.length - 1 ? pad : skin, width, len, width, 0, -len / 2);
+    node.add(j);
+    joints.push(j);
+    node = j;
+  });
+  return joints;
+}
+
+// One controller-driven hand. Each instance tracks and animates independently.
+class Hand {
+  constructor(renderer, rig, index) {
+    this.ray = renderer.xr.getController(index);
+    this.grip = renderer.xr.getControllerGrip(index);
+    rig.add(this.ray, this.grip);
+    this.handedness = null;
+    this.gamepad = null;
+    this.model = null;
+    this.curl = { index: 0, grip: 0, thumb: 0 };
+
+    this.ray.addEventListener('connected', ({ data }) => {
+      this.disconnect();
+      if (data.handedness === 'none' || !data.gamepad) return;
+      this.handedness = data.handedness;
+      this.gamepad = data.gamepad;
+      this.build(data.handedness === 'left' ? 1 : -1);
+    });
+    this.ray.addEventListener('disconnected', () => this.disconnect());
+  }
+
+  disconnect() {
+    if (this.model) this.grip.remove(this.model);
+    this.model = this.gamepad = this.handedness = null;
+  }
+
+  // p = direction of the palm normal on grip X (+1 left, -1 right)
+  build(p) {
+    this.p = p;
+    this.model = new THREE.Group();
+    const x = -p * 0.022;
+    part(this.model, skin, 0.028, 0.09, 0.084, x, 0, 0);          // palm
+    part(this.model, pad, 0.042, 0.07, 0.064, x, 0.08, 0.002);    // wrist cuff
+    this.fingers = [[0.042, 0.027, 0.022], [0.046, 0.03, 0.023], [0.043, 0.028, 0.022], [0.034, 0.022, 0.02]]
+      .map((lengths, i) => {
+        const base = new THREE.Group();
+        base.position.set(x, -0.045, -0.031 + i * 0.021);
+        this.model.add(base);
+        return finger(base, lengths, 0.019);
+      });
+    const thumbBase = new THREE.Group();
+    thumbBase.position.set(-p * 0.01, 0.015, -0.042);
+    thumbBase.rotation.x = 0.9;
+    this.model.add(thumbBase);
+    this.thumb = finger(thumbBase, [0.045, 0.032], 0.022);
+    this.grip.add(this.model);
+  }
+
+  update(dt) {
+    if (!this.gamepad || !this.model) return;
+    const b = this.gamepad.buttons;
+    const touching = [3, 4, 5].some((i) => b[i]?.touched);
+    const k = 1 - Math.exp(-20 * dt);
+    const c = this.curl;
+    c.index += ((b[0]?.value ?? 0) - c.index) * k;
+    c.grip += ((b[1]?.value ?? 0) - c.grip) * k;
+    c.thumb += ((touching ? 1 : 0) - c.thumb) * k;
+
+    this.fingers.forEach((joints, i) => {
+      const amount = 0.15 + 0.85 * (i === 0 ? c.index : c.grip);
+      joints.forEach((j, n) => { j.rotation.z = this.p * amount * [1.2, 1.5, 1.0][n]; });
+    });
+    this.thumb.forEach((j) => { j.rotation.z = this.p * (0.1 + 0.6 * c.thumb); });
+  }
+}
+
+// ===== Locomotion.js =====
+
+const UP = new THREE.Vector3(0, 1, 0);
+
+class Locomotion {
+  constructor(rig, hands, colliders) {
+    Object.assign(this, { rig, hands, colliders });
+    this.velocity = new THREE.Vector3();
+    this.target = new THREE.Vector3();
+    this.forward = new THREE.Vector3();
+    this.head = new THREE.Vector3();
+    this.snapReady = true;
+    this.sprinting = false;
+    this.keys = new Set();
+    this.setupDesktop();
+  }
+
+  setupDesktop() {
+    addEventListener('keydown', (e) => this.keys.add(e.code));
+    addEventListener('keyup', (e) => this.keys.delete(e.code));
+    addEventListener('blur', () => this.keys.clear());
+    addEventListener('pointermove', (e) => {
+      if (!(e.buttons & 1)) return;
+      const cam = this.rig.camera;
+      this.rig.rotation.y -= e.movementX * 0.004;
+      cam.rotation.x = THREE.MathUtils.clamp(cam.rotation.x - e.movementY * 0.004, -1.4, 1.4);
+    });
+  }
+
+  stick(side) {
+    const pad = this.hands.find((h) => h.handedness === side)?.gamepad;
+    const dz = CONFIG.move.deadzone;
+    let x = pad?.axes[2] ?? 0, y = pad?.axes[3] ?? 0;
+    const len = Math.hypot(x, y);
+    const s = len > dz ? Math.min((len - dz) / (1 - dz), 1) / len : 0;
+    return { x: x * s, y: y * s, click: !!pad?.buttons[3]?.pressed };
+  }
+
+  update(dt) {
+    const { move, turn } = CONFIG;
+    const left = this.stick('left'), right = this.stick('right');
+    const key = (c) => (this.keys.has(c) ? 1 : 0);
+    let x = left.x + key('KeyD') - key('KeyA');
+    let z = left.y + key('KeyS') - key('KeyW');
+    const len = Math.hypot(x, z);
+    if (len > 1) { x /= len; z /= len; }
+
+    // Sprint latches on stick click and ends when you stop moving.
+    if (left.click) this.sprinting = true;
+    if (len < 0.1) this.sprinting = false;
+    const speed = this.sprinting || this.keys.has('ShiftLeft') ? move.sprint : move.walk;
+
+    // Movement follows where the head faces, flattened to the ground.
+    this.rig.camera.getWorldDirection(this.forward).setY(0).normalize();
+    const f = this.forward;
+    this.target.set(-f.z * x - f.x * z, 0, f.x * x - f.z * z).multiplyScalar(speed);
+    this.velocity.lerp(this.target, 1 - Math.exp(-move.accel * dt));
+    this.rig.position.addScaledVector(this.velocity, dt);
+
+    if (turn.mode === 'smooth') {
+      this.turnAroundHead(-right.x * turn.smoothSpeed * dt);
+    } else if (this.snapReady && Math.abs(right.x) > 0.6) {
+      this.turnAroundHead(-Math.sign(right.x) * turn.snapAngle);
+      this.snapReady = false;
+    } else if (Math.abs(right.x) < 0.3) {
+      this.snapReady = true;
+    }
+    this.collide();
+  }
+
+  turnAroundHead(angle) {
+    if (!angle) return;
+    this.rig.headPosition(this.head);
+    this.rig.position.sub(this.head).applyAxisAngle(UP, angle).add(this.head);
+    this.rig.rotateY(angle);
+  }
+
+  // Circle (body) against footprints. Also catches real-world steps into walls.
+  collide() {
+    const r = CONFIG.move.bodyRadius;
+    this.rig.headPosition(this.head);
+    for (const b of this.colliders) {
+      const { x, z } = this.head;
+      const dx = x - THREE.MathUtils.clamp(x, b.minX, b.maxX);
+      const dz = z - THREE.MathUtils.clamp(z, b.minZ, b.maxZ);
+      const d = Math.hypot(dx, dz);
+      if (d >= r) continue;
+      let px, pz;
+      if (d > 1e-5) {
+        px = (dx / d) * (r - d); pz = (dz / d) * (r - d);
+      } else { // head centre inside the box: leave by the nearest face
+        const exits = [[b.minX - r - x, 0], [b.maxX + r - x, 0], [0, b.minZ - r - z], [0, b.maxZ + r - z]];
+        [px, pz] = exits.sort((a, c) => Math.hypot(...a) - Math.hypot(...c))[0];
+      }
+      this.rig.position.x += px; this.rig.position.z += pz;
+      this.head.x += px; this.head.z += pz;
+    }
+  }
+}
+
+// ===== TestEnvironment.js =====
+
+// 30 x 30 m training yard at real-world scale. Returns collision footprints.
+function createTestEnvironment(scene) {
+  scene.background = new THREE.Color(0x9fb4c4);
+  scene.fog = new THREE.Fog(0x9fb4c4, 25, 70);
+  scene.add(new THREE.HemisphereLight(0xdfeaff, 0x55503f, 1.6));
+  const sun = new THREE.DirectionalLight(0xfff1d6, 1.6);
+  sun.position.set(8, 15, 5);
+  scene.add(sun);
+
+  const lambert = (color) => new THREE.MeshLambertMaterial({ color });
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(30, 30), lambert(0x77705c));
+  ground.rotation.x = -Math.PI / 2;
+  const grid = new THREE.GridHelper(30, 30, 0x4d493c, 0x5f5a4a); // 1 m squares
+  grid.position.y = 0.003;
+  scene.add(ground, grid);
+
+  const colliders = [];
+  const geo = new THREE.BoxGeometry(1, 1, 1);
+  const dummy = new THREE.Object3D();
+  // One InstancedMesh per material = one draw call per group.
+  function boxes(color, list, solid = true) {
+    const mesh = new THREE.InstancedMesh(geo, lambert(color), list.length);
+    list.forEach(([x, z, w, h, d, y = h / 2], i) => {
+      dummy.position.set(x, y, z);
+      dummy.scale.set(w, h, d);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(i, dummy.matrix);
+      if (solid) colliders.push({ minX: x - w / 2, maxX: x + w / 2, minZ: z - d / 2, maxZ: z + d / 2 });
+    });
+    scene.add(mesh);
+  }
+
+  // [x, z, width, height, depth, centreY?]
+  boxes(0x8c8a82, [[0, -15, 30, 2.4, 0.3], [0, 15, 30, 2.4, 0.3], [-15, 0, 0.3, 2.4, 30], [15, 0, 0.3, 2.4, 30]]);
+  boxes(0x7d6a46, [[-4, -5, 1, 1, 1], [-2.9, -5.2, 1, 1, 1], [5, -3, 1.2, 1.2, 1.2], [-7, 4, 1, 0.6, 1]]);
+  boxes(0x9a927c, [[0, -8, 3, 1.1, 0.3], [6, -9, 3, 1.1, 0.3], [-8, -7, 0.3, 1.1, 3]]); // low cover
+  boxes(0x55624a, [[6.4, 4, 0.2, 2.1, 0.2], [7.6, 4, 0.2, 2.1, 0.2]]);                  // doorway, 1 m clear
+  boxes(0x55624a, [[7, 4, 1.4, 0.15, 0.2, 2.175]], false);                              // lintel
+  boxes(0xd8a23a, [[-2, -2, 0.08, 1.8, 0.08]]);                                         // 1.8 m reference pole
+
+  return colliders;
+}
+
+// ===== main.js =====
+
+const engine = createEngine();
+const colliders = createTestEnvironment(engine.scene);
+const rig = new PlayerRig(engine);
+const hands = [0, 1].map((i) => new Hand(engine.renderer, rig, i));
+engine.systems.push(new Locomotion(rig, hands, colliders), ...hands);
+engine.start();
+</script>
+</body>
+</html>
